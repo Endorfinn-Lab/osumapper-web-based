@@ -1,0 +1,26 @@
+{
+  "name": "osumapper",
+  "version": "7.0.0",
+  "description": "An automatic beatmap generator using Tensorflow / Deep Learning.",
+  "main": "load_map.js",
+  "dependencies": {
+    "express": "^4.17.1",
+    "osu-buffer": "^1.3.5",
+    "polynomial": "^1.4.3"
+  },
+  "devDependencies": {},
+  "scripts": {
+    "dev": "node gen_maplist.js",
+    "start": "node gen_maplist.js",
+    "build": "node --check gen_maplist.js",
+    "lint": "node --check gen_maplist.js && node --check maplist_maker/osuPathFinder.js && node --check maplist_maker/osuDBGetter.js && node --check load_map.js && node --check newcombo.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kotritrona/osumapper.git"
+  },
+  "author": "kotritrona",
+  "license": "Apache-2.0"
+}
