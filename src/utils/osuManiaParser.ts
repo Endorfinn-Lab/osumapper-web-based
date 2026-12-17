@@ -32,6 +32,7 @@ export function parseOsuText(
   let sliderVelocity = 1.4;
 
   const timingPoints: TimingPoint[] = [];
+  const rawTimingLines: string[] = [];
   const hitObjects: ManiaHitObject[] = [];
 
   let currentUninheritedMsPerBeat = 500;
@@ -88,6 +89,7 @@ export function parseOsuText(
     } else if (section === '[timingpoints]') {
       const parts = line.split(',');
       if (parts.length >= 2) {
+        rawTimingLines.push(line);
         const time = parseFloat(parts[0]) || 0;
         const beatLen = parseFloat(parts[1]) || 500;
         const meter = parts.length >= 3 ? parseInt(parts[2], 10) || 4 : 4;
@@ -158,6 +160,10 @@ export function parseOsuText(
     obj.key = Math.max(0, Math.min(keyCount - 1, Math.floor((obj.x * keyCount) / 512)));
   }
 
+  timingPoints.sort((a, b) =>
+    a.time !== b.time ? a.time - b.time : a.uninherited === b.uninherited ? 0 : a.uninherited ? -1 : 1,
+  );
+
   const firstUninherited = timingPoints.find((tp) => tp.uninherited);
   const bpm = firstUninherited ? Math.round((60000 / firstUninherited.msPerBeat) * 100) / 100 : 120;
   const nObjects = nCircles + nHolds;
@@ -194,6 +200,7 @@ export function parseOsuText(
     song_source: source,
     song_tags: tags,
     timingPoints,
+    rawTimingLines,
     hitObjects,
     rawOsuText: content,
     audioFile: meta.audioFile,
@@ -435,7 +442,15 @@ export function buildManiaOsuText(notes: GeneratedManiaNote[], params: Generatin
     '//Storyboard Sound Samples',
     '',
     '[TimingPoints]',
-    `${Math.round(params.offset)},${tickLength.toFixed(6)},4,2,1,100,1,0`,
+    ...(params.rawTimingLines && params.rawTimingLines.length > 0
+      ? params.rawTimingLines
+      : params.timingPoints && params.timingPoints.length > 0
+      ? params.timingPoints.map((tp) =>
+          tp.uninherited
+            ? `${Math.round(tp.time)},${tp.msPerBeat.toFixed(6)},${tp.meter || 4},2,1,100,1,0`
+            : `${Math.round(tp.time)},${(-100 / Math.max(0.1, tp.sliderMultiplier || 1)).toFixed(6)},${tp.meter || 4},2,1,100,0,0`,
+        )
+      : [`${Math.round(params.offset)},${tickLength.toFixed(6)},4,2,1,100,1,0`]),
     '',
     '[HitObjects]',
     ...hitObjectLines,

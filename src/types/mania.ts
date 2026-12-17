@@ -44,6 +44,7 @@ export interface ManiaMapEntry {
   song_source: string;
   song_tags: string;
   timingPoints?: TimingPoint[];
+  rawTimingLines?: string[];
   hitObjects?: ManiaHitObject[];
   rawOsuText?: string;
   audioFile?: File;
@@ -187,6 +188,7 @@ export interface GeneratingParams {
   rotate_mode: 0 | 1 | 2 | 3 | 4;
   key_fix: 0 | 1 | 2 | 3;
   style_preference: ImprovisationStyle;
+  dominant_focus?: 'auto' | 'vocal' | 'instrumental';
   silence_gate: number;
   vocal_restraint: number;
   improvisation_level: number;
@@ -203,6 +205,8 @@ export interface GeneratingParams {
   overall_difficulty: number;
   slider_velocity: number;
   audio_filename: string;
+  timingPoints?: TimingPoint[];
+  rawTimingLines?: string[];
 }
 
 export interface GeneratedManiaNote {

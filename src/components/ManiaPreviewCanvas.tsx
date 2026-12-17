@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, RotateCcw } from 'lucide-react';
-import type { GeneratedManiaNote } from '../types/mania';
+import type { GeneratedManiaNote, TimingPoint } from '../types/mania';
+import { buildTimingGrid } from '../utils/maniaEngine';
 
 interface ManiaPreviewCanvasProps {
   notes: GeneratedManiaNote[];
@@ -9,6 +10,8 @@ interface ManiaPreviewCanvasProps {
   offsetMs: number;
   durationMs: number;
   audioUrl: string | null;
+  timingPoints?: TimingPoint[];
+  sliderVelocity?: number;
 }
 
 export const ManiaPreviewCanvas: React.FC<ManiaPreviewCanvasProps> = ({
@@ -18,6 +21,8 @@ export const ManiaPreviewCanvas: React.FC<ManiaPreviewCanvasProps> = ({
   offsetMs,
   durationMs,
   audioUrl,
+  timingPoints,
+  sliderVelocity,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -27,6 +32,19 @@ export const ManiaPreviewCanvas: React.FC<ManiaPreviewCanvasProps> = ({
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentTimeMs, setCurrentTimeMs] = useState<number>(0);
   const [scrollSpeed, setScrollSpeed] = useState<number>(22);
+
+  const beatGrid = useMemo(
+    () =>
+      buildTimingGrid({
+        bpm,
+        offset: offsetMs,
+        durationMs: Math.max(durationMs, 1000),
+        divisor: 2,
+        baseSliderVelocity: sliderVelocity || 1.4,
+        timingPoints,
+      }),
+    [bpm, offsetMs, durationMs, timingPoints, sliderVelocity],
+  );
 
   useEffect(() => {
     setIsPlaying(false);
@@ -65,21 +83,27 @@ export const ManiaPreviewCanvas: React.FC<ManiaPreviewCanvasProps> = ({
         ctx.strokeRect(x, 0, laneWidth, h);
       }
 
-      // Beat grid lines
-      const safeBpm = Number.isFinite(bpm) && bpm > 0 ? Math.max(30, bpm) : 120;
-      const beatMs = 60000 / safeBpm;
+      // Multi-BPM beat grid lines (binary search visible window)
       const visibleTimeSpan = receptorY / pxPerMs;
       const minTime = currentTimeMs - 150;
       const maxTime = currentTimeMs + visibleTimeSpan;
 
-      const firstBeatIdx = Math.max(0, Math.floor((minTime - offsetMs) / beatMs));
-      const lastBeatIdx = Math.ceil((maxTime - offsetMs) / beatMs);
-      ctx.strokeStyle = '#1E293B';
-      ctx.lineWidth = 1;
-      for (let b = firstBeatIdx; b <= lastBeatIdx; b++) {
-        const t = offsetMs + b * beatMs;
+      const ts = beatGrid.timestamps;
+      let lo = 0;
+      let hi = ts.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (ts[mid] < minTime) lo = mid + 1;
+        else hi = mid;
+      }
+
+      for (let idx = lo; idx < ts.length && ts[idx] <= maxTime; idx++) {
+        const t = ts[idx];
         const y = receptorY - (t - currentTimeMs) * pxPerMs;
         if (y >= 0 && y <= receptorY) {
+          const isWholeBeat = beatGrid.divIndices[idx] === 0;
+          ctx.strokeStyle = isWholeBeat ? '#334155' : '#162032';
+          ctx.lineWidth = isWholeBeat ? 1.25 : 1;
           ctx.beginPath();
           ctx.moveTo(startX, y);
           ctx.lineTo(startX + totalPlayfieldW, y);
@@ -109,6 +133,11 @@ export const ManiaPreviewCanvas: React.FC<ManiaPreviewCanvasProps> = ({
               ? 'rgba(56, 189, 248, 0.35)'
               : 'rgba(226, 232, 240, 0.3)';
             ctx.fillRect(x + 4, bodyTop, nw - 8, bodyBot - bodyTop);
+          }
+          // LN tail release cap
+          if (yTail >= -6 && yTail <= receptorY) {
+            ctx.fillStyle = noteColor;
+            ctx.fillRect(x + 2, yTail - 3, nw - 4, 4);
           }
         }
 
@@ -141,7 +170,7 @@ export const ManiaPreviewCanvas: React.FC<ManiaPreviewCanvasProps> = ({
     };
 
     draw();
-  }, [notes, keyCount, bpm, offsetMs, currentTimeMs, scrollSpeed]);
+  }, [notes, keyCount, beatGrid, currentTimeMs, scrollSpeed]);
 
   useEffect(() => {
     if (!isPlaying) {

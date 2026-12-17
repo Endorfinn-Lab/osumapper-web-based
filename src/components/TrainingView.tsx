@@ -416,17 +416,23 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
                       .map(([k, count]) => `${k}: ${count.toLocaleString()}`)
                       .join(' · ')}
                   </p>
-                  {activeModel?.customPatterns && (
-                    <div className="pt-1">
+                  <div className="flex items-center gap-2 pt-1">
+                    <a
+                      href="/api/models/download/mania_pattern"
+                      className="flex-1 text-center px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 whitespace-nowrap shrink-0"
+                    >
+                      Download .npz
+                    </a>
+                    {activeModel?.customPatterns && (
                       <button
                         type="button"
                         onClick={handleExportPatternNpz}
-                        className="w-full px-2.5 py-1.5 text-xs font-medium rounded-md bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/40 whitespace-nowrap shrink-0"
+                        className="flex-1 px-2.5 py-1.5 text-xs font-medium rounded-md bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/40 whitespace-nowrap shrink-0"
                       >
                         Export Trained .npz
                       </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
               </div>
             </div>

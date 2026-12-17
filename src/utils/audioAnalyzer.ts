@@ -128,6 +128,13 @@ function percentileNormalize(arr: Float32Array, percentile = 0.96): number {
   return ref;
 }
 
+function sampleLinear(arr: Float32Array, idxFloat: number): number {
+  if (idxFloat < 0 || idxFloat >= arr.length - 1) return 0;
+  const i0 = Math.floor(idxFloat);
+  const frac = idxFloat - i0;
+  return arr[i0] * (1 - frac) + arr[i0 + 1] * frac;
+}
+
 export async function decodeAndAnalyzeAudio(file: File): Promise<AudioAnalysisResult> {
   const arrayBuf = await file.arrayBuffer();
   const AudioCtx =
@@ -140,67 +147,188 @@ export async function decodeAndAnalyzeAudio(file: File): Promise<AudioAnalysisRe
     const sr = audioBuffer.sampleRate;
     const durationMs = Math.round(audioBuffer.duration * 1000);
 
-    // Estimate BPM & Offset across the ENTIRE song using energy flux envelope (512-sample frames)
-    const hop = 512;
+    // Compute 256-sample (~5.8ms) hop envelope for both full-band and low-pass kick energy
+    const hop = 256;
     const frameCount = Math.floor(mono.length / hop);
-    const flux = new Float32Array(frameCount);
-    let prevEnergy = 0;
+    const rawEnergy = new Float32Array(frameCount);
+    const lowRawEnergy = new Float32Array(frameCount);
+
+    // Simple ~180Hz 1-pole low-pass filter to isolate kick/bass transients
+    const rc = 1 / (2 * Math.PI * 180);
+    const dt = 1 / sr;
+    const lpAlpha = dt / (rc + dt);
+    let lpState = 0;
+
     for (let f = 0; f < frameCount; f++) {
-      let energy = 0;
+      let eFull = 0;
+      let eLow = 0;
       const base = f * hop;
       for (let i = 0; i < hop; i++) {
         const s = mono[base + i];
-        energy += s * s;
+        lpState += lpAlpha * (s - lpState);
+        eFull += s * s;
+        eLow += lpState * lpState;
       }
-      flux[f] = Math.max(0, energy - prevEnergy);
-      prevEnergy = energy;
-      if (f > 0 && f % 6000 === 0) {
+      rawEnergy[f] = Math.sqrt(eFull / hop);
+      lowRawEnergy[f] = Math.sqrt(eLow / hop);
+      if (f > 0 && f % 10000 === 0) {
         await yieldToMain();
       }
+    }
+
+    // Reference energies (95th percentile) for log-compressed onset flux
+    const sortedFull = Float32Array.from(rawEnergy).sort();
+    const sortedLow = Float32Array.from(lowRawEnergy).sort();
+    const refFull = Math.max(1e-6, sortedFull[Math.floor(sortedFull.length * 0.95)] || 1e-4);
+    const refLow = Math.max(1e-6, sortedLow[Math.floor(sortedLow.length * 0.95)] || 1e-4);
+
+    const flux = new Float32Array(frameCount);
+    let prevLogFull = 0;
+    let prevLogLow = 0;
+    for (let f = 0; f < frameCount; f++) {
+      const logFull = Math.log1p(12 * (rawEnergy[f] / refFull));
+      const logLow = Math.log1p(14 * (lowRawEnergy[f] / refLow));
+      const dFull = Math.max(0, logFull - prevLogFull);
+      const dLow = Math.max(0, logLow - prevLogLow);
+      flux[f] = dFull * 0.55 + dLow * 0.45;
+      prevLogFull = logFull;
+      prevLogLow = logLow;
+    }
+
+    // Pick peaky onset frames (local adaptive contrast) so sustained pads don't blur beat grid
+    const onset = new Float32Array(frameCount);
+    for (let f = 0; f < frameCount; f++) {
+      let localSum = 0;
+      let count = 0;
+      for (let k = Math.max(0, f - 4); k <= Math.min(frameCount - 1, f + 4); k++) {
+        localSum += flux[k];
+        count++;
+      }
+      const localMean = localSum / Math.max(1, count);
+      onset[f] = Math.max(0, flux[f] - localMean * 0.65);
     }
 
     const framesPerSec = sr / hop;
-    let bestBpm = 140;
-    let bestScore = -1;
 
-    // Sample evenly across the entire song duration (intro, verses, chorus, outro)
-    const maxLagFrames = Math.ceil((60 / 70) * framesPerSec * 2);
-    const searchableLen = Math.max(0, flux.length - maxLagFrames);
-    const stride = Math.max(1, Math.floor(searchableLen / 5000));
-
-    for (let bpm = 75; bpm <= 210; bpm += 1) {
-      const lagFrames = (60 / bpm) * framesPerSec;
-      let score = 0;
-      for (let i = 0; i < searchableLen; i += stride) {
-        const lag1 = Math.round(i + lagFrames);
-        const lag2 = Math.round(i + lagFrames * 2);
-        score += flux[i] * (flux[lag1] || 0) + 0.5 * flux[i] * (flux[lag2] || 0);
-      }
-      if (score > bestScore) {
-        bestScore = score;
-        bestBpm = bpm;
-      }
-      if (bpm % 25 === 0) {
-        await yieldToMain();
+    // Sample active transient frames evenly across the whole song
+    const activeFrames: number[] = [];
+    const segStep = Math.max(1, Math.floor(frameCount / 6000));
+    const activeFloor = refFull * 0.12;
+    for (let f = 4; f < frameCount - Math.ceil(framesPerSec * 4); f += segStep) {
+      if (rawEnergy[f] >= activeFloor && onset[f] > 0.01) {
+        activeFrames.push(f);
       }
     }
 
-    // Estimate beat phase across the full song to align offset accurately
-    const beatFrames = Math.max(1, Math.round((60 / bestBpm) * framesPerSec));
-    let bestPhase = 0;
-    let bestPhaseEnergy = -1;
-    const phaseStep = Math.max(beatFrames, Math.floor(flux.length / 48) * beatFrames);
-    for (let phase = 0; phase < beatFrames; phase++) {
+    const scoreCandidateBpm = (bpm: number): number => {
+      const beatLag = (60 / bpm) * framesPerSec;
+      let acc = 0;
+      for (let idx = 0; idx < activeFrames.length; idx++) {
+        const f = activeFrames[idx];
+        const o0 = onset[f];
+        const c1 = sampleLinear(onset, f + beatLag);
+        const c2 = sampleLinear(onset, f + beatLag * 2);
+        const c4 = sampleLinear(onset, f + beatLag * 4);
+        acc += o0 * (c1 * 1.0 + c2 * 0.75 + c4 * 0.45);
+      }
+      const norm = acc / Math.max(1, activeFrames.length);
+      // Gentle perceptual prior centered near 135 BPM to break exact 1x vs 2x ambiguity cleanly
+      const logRatio = Math.log2(bpm / 135);
+      const prior = Math.exp(-0.5 * (logRatio / 0.55) * (logRatio / 0.55));
+      return norm * (0.82 + 0.18 * prior);
+    };
+
+    // Pass 1: Fractional 0.5 BPM scan from 75..215 BPM
+    let coarseBpm = 140;
+    let bestCoarseScore = -1;
+    if (activeFrames.length > 0) {
+      for (let bpm = 75; bpm <= 215; bpm += 0.5) {
+        const s = scoreCandidateBpm(bpm);
+        if (s > bestCoarseScore) {
+          bestCoarseScore = s;
+          coarseBpm = bpm;
+        }
+        if (Math.round(bpm * 2) % 30 === 0) {
+          await yieldToMain();
+        }
+      }
+    }
+
+    // Pass 2: Fine 0.05 BPM scan around coarse winner
+    let fineBpm = coarseBpm;
+    let bestFineScore = -1;
+    if (activeFrames.length > 0) {
+      for (let bpm = Math.max(70, coarseBpm - 1.5); bpm <= Math.min(220, coarseBpm + 1.5); bpm += 0.05) {
+        const s = scoreCandidateBpm(bpm);
+        if (s > bestFineScore) {
+          bestFineScore = s;
+          fineBpm = bpm;
+        }
+      }
+    }
+
+    // Check octave relation (half / double) via on-beat vs off-beat strength
+    const checkDouble = fineBpm * 2 <= 215 ? scoreCandidateBpm(fineBpm * 2) : 0;
+    if (checkDouble > bestFineScore * 1.04 && fineBpm < 105) {
+      fineBpm *= 2;
+    }
+
+    // Snap clean whole/.5 BPMs within 0.12 BPM tolerance so multi-minute songs stay drift-free
+    const nearestHalf = Math.round(fineBpm * 2) / 2;
+    const bestBpm = Math.abs(fineBpm - nearestHalf) <= 0.12 ? nearestHalf : Math.round(fineBpm * 100) / 100;
+
+    // Pass 3: Zero-drift exact fractional beat-grid Offset alignment (1ms precision)
+    const beatMs = 60000 / bestBpm;
+    const evalPhaseScore = (offsetMs: number): number => {
       let sum = 0;
-      for (let f = phase; f < flux.length; f += Math.max(beatFrames, Math.floor(phaseStep / 48))) {
-        sum += flux[f];
+      let count = 0;
+      const totalBeats = Math.floor((durationMs - offsetMs) / beatMs);
+      const beatStride = Math.max(1, Math.floor(totalBeats / 180));
+      for (let b = 0; b < totalBeats; b += beatStride) {
+        const tMs = offsetMs + b * beatMs;
+        if (tMs < 0) continue;
+        const fFloat = (tMs / 1000) * framesPerSec;
+        if (fFloat >= onset.length - 1) break;
+        const val = sampleLinear(onset, fFloat);
+        const lowBoost = sampleLinear(lowRawEnergy, fFloat) / refLow;
+        sum += val + lowBoost * 0.25;
+        count++;
       }
-      if (sum > bestPhaseEnergy) {
-        bestPhaseEnergy = sum;
-        bestPhase = phase;
+      return count > 0 ? sum / count : 0;
+    };
+
+    let coarsePhaseMs = 0;
+    let bestPhaseScore = -1;
+    for (let phi = 0; phi < beatMs; phi += 2) {
+      const s = evalPhaseScore(phi);
+      if (s > bestPhaseScore) {
+        bestPhaseScore = s;
+        coarsePhaseMs = phi;
       }
     }
-    const estimatedOffsetMs = Math.round((bestPhase * hop * 1000) / sr);
+
+    let bestPhaseMs = coarsePhaseMs;
+    let bestFinePhaseScore = bestPhaseScore;
+    for (let phi = coarsePhaseMs - 4; phi <= coarsePhaseMs + 4; phi += 1) {
+      const wrapped = ((phi % beatMs) + beatMs) % beatMs;
+      const s = evalPhaseScore(wrapped);
+      if (s > bestFinePhaseScore) {
+        bestFinePhaseScore = s;
+        bestPhaseMs = wrapped;
+      }
+    }
+
+    // Advance modulo beatMs past leading dead silence so offset lands right on first audible beat
+    let estimatedOffsetMs = Math.round(bestPhaseMs);
+    const silenceFloor = refFull * 0.04;
+    for (let b = 0; b < 64; b++) {
+      const candMs = bestPhaseMs + b * beatMs;
+      const fIdx = Math.min(frameCount - 1, Math.max(0, Math.round((candMs / 1000) * framesPerSec)));
+      if (rawEnergy[fIdx] >= silenceFloor || flux[fIdx] > 0.05) {
+        estimatedOffsetMs = Math.round(candMs);
+        break;
+      }
+    }
 
     return {
       durationMs,

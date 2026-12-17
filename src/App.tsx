@@ -55,6 +55,7 @@ export const DEFAULT_GEN_PARAMS: GeneratingParams = {
   rotate_mode: 4,
   key_fix: 0,
   style_preference: 'auto',
+  dominant_focus: 'auto',
   silence_gate: 0.55,
   vocal_restraint: 0.75,
   improvisation_level: 0.7,
@@ -707,6 +708,8 @@ export const App: React.FC = () => {
           bpm: analysis.estimatedBpm,
           offset: analysis.estimatedOffsetMs,
           durationMs: analysis.durationMs,
+          timingPoints: undefined,
+          rawTimingLines: undefined,
           title: prev.title === 'Generated Mania Track' ? cleanTitle : prev.title,
           audio_filename: file.name,
         };
@@ -748,7 +751,8 @@ export const App: React.FC = () => {
         return;
       }
 
-      const firstUninherited = parsed.timingPoints?.find((t) => t.uninherited);
+      const uninheritedSections = parsed.timingPoints?.filter((t) => t.uninherited) || [];
+      const firstUninherited = uninheritedSections[0];
       const offset = firstUninherited ? Math.round(firstUninherited.time) : 0;
 
       setGenParams((prev) => ({
@@ -757,6 +761,8 @@ export const App: React.FC = () => {
         key_fix: parsed.key_count <= 5 ? 0 : 3,
         bpm: parsed.bpm,
         offset,
+        timingPoints: parsed.timingPoints,
+        rawTimingLines: parsed.rawTimingLines,
         durationMs: parsed.total_time > 0 ? parsed.total_time + 1500 : prev.durationMs,
         title: parsed.song_title || prev.title,
         title_unicode: parsed.song_title_unicode || parsed.song_title || prev.title_unicode,
@@ -773,10 +779,12 @@ export const App: React.FC = () => {
       }));
 
       timedOsuLoadedRef.current = true;
+      const multiBpmNote =
+        uninheritedSections.length > 1 ? ` · ${uninheritedSections.length} timing sections` : '';
       setGeneratingJob((prev) => ({
         ...prev,
         timedOsuFileName: file.name,
-        inputStatus: `Timed .osu "${file.name}" loaded (${parsed.key_count}K · BPM ${parsed.bpm} · Offset ${offset}ms). Metadata is locked from .osu.`,
+        inputStatus: `Timed .osu "${file.name}" loaded (${parsed.key_count}K · BPM ${parsed.bpm} · Offset ${offset}ms${multiBpmNote}). Timing & metadata locked from .osu.`,
       }));
     } catch (err) {
       setGeneratingJob((prev) => ({
@@ -788,6 +796,11 @@ export const App: React.FC = () => {
 
   const handleClearTimedOsu = () => {
     timedOsuLoadedRef.current = false;
+    setGenParams((prev) => ({
+      ...prev,
+      timingPoints: undefined,
+      rawTimingLines: undefined,
+    }));
     setGeneratingJob((prev) => ({
       ...prev,
       timedOsuFileName: null,

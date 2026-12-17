@@ -11,6 +11,7 @@ import type {
   ModelDefaultGenParams,
   PatternKeyBucket,
   PreparedTrainingCache,
+  TimingPoint,
   TrainedManiaModel,
   TrainingParams,
   TrainingStage,
@@ -142,6 +143,108 @@ function clampRoundStep(val: number, min: number, max: number, step = 0.05): num
   return Number((Math.round(clamped / step) * step).toFixed(2));
 }
 
+export interface TimingGrid {
+  timestamps: number[];
+  divIndices: number[];
+  tickLengths: number[];
+  svMultipliers: number[];
+}
+
+export function buildTimingGrid(options: {
+  bpm: number;
+  offset: number;
+  durationMs: number;
+  divisor: number;
+  baseSliderVelocity: number;
+  timingPoints?: TimingPoint[];
+}): TimingGrid {
+  const divisor = Math.max(1, Math.round(options.divisor || 4));
+  const durationMs = Math.max(1000, options.durationMs);
+  const baseSv = Math.max(0.1, options.baseSliderVelocity || 1.4);
+
+  const sortedTps = [...(options.timingPoints || [])].sort((a, b) =>
+    a.time !== b.time ? a.time - b.time : a.uninherited === b.uninherited ? 0 : a.uninherited ? -1 : 1,
+  );
+  const uninherited = sortedTps.filter((t) => t.uninherited && t.msPerBeat > 0);
+  const sections: TimingPoint[] =
+    uninherited.length > 0
+      ? uninherited
+      : [
+          {
+            time: Number.isFinite(options.offset) ? options.offset : 0,
+            msPerBeat: 60000 / Math.max(30, options.bpm || 140),
+            meter: 4,
+            uninherited: true,
+            sliderMultiplier: 1.0,
+          },
+        ];
+
+  const timestamps: number[] = [];
+  const divIndices: number[] = [];
+  const tickLengths: number[] = [];
+  const svMultipliers: number[] = [];
+
+  let tpPtr = 0;
+  let activeSvMult = 1.0;
+
+  for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+    const sec = sections[sIdx];
+    const msPerBeat = Math.max(40, sec.msPerBeat);
+    const stepMs = msPerBeat / divisor;
+    const nextTime = sIdx + 1 < sections.length ? sections[sIdx + 1].time : durationMs;
+
+    let secStart = sec.time;
+    // If negative offset, advance by whole beats (msPerBeat) so divSlot === 0 stays aligned to 1/1 white lines
+    if (secStart < 0) {
+      const beatsToSkip = Math.ceil(-secStart / msPerBeat);
+      secStart += beatsToSkip * msPerBeat;
+    }
+
+    if (secStart >= nextTime) continue;
+
+    let localTick = 0;
+    while (true) {
+      const tFloat = secStart + localTick * stepMs;
+      if (tFloat >= nextTime - 1 || tFloat > durationMs) break;
+      const tMs = Math.round(tFloat);
+
+      while (tpPtr < sortedTps.length && sortedTps[tpPtr].time <= tMs + 1) {
+        if (sortedTps[tpPtr].uninherited) {
+          activeSvMult = 1.0;
+        } else {
+          activeSvMult = sortedTps[tpPtr].sliderMultiplier || 1.0;
+        }
+        tpPtr++;
+      }
+
+      timestamps.push(tMs);
+      divIndices.push(localTick % divisor);
+      tickLengths.push(msPerBeat);
+      svMultipliers.push(baseSv * activeSvMult);
+      localTick++;
+
+      if (timestamps.length >= 24000) break;
+    }
+    if (timestamps.length >= 24000) break;
+  }
+
+  return { timestamps, divIndices, tickLengths, svMultipliers };
+}
+
+function findNearestTickIndex(timestamps: number[], targetMs: number): number {
+  let lo = 0;
+  let hi = timestamps.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (timestamps[mid] < targetMs) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && Math.abs(timestamps[lo - 1] - targetMs) <= Math.abs(timestamps[lo] - targetMs)) {
+    return lo - 1;
+  }
+  return lo;
+}
+
 async function extractMapSamples(
   maps: ManiaMapEntry[],
   divisor: number,
@@ -194,24 +297,34 @@ async function extractMapSamples(
             },
           ];
 
-    const uninherited = timingPts.filter((t) => t.uninherited);
-    const firstTp = uninherited[0] || timingPts[0];
-    const tickLen = Math.max(50, firstTp.msPerBeat);
-    const stepMs = tickLen / divisor;
+    const uninherited = (map.timingPoints || []).filter((t) => t.uninherited && t.msPerBeat > 0);
+    const firstTp = uninherited[0];
     const lastTime = map.total_time > 0 ? map.total_time + 500 : hitObjs[hitObjs.length - 1].endTime + 500;
-    const startTime = Math.max(0, firstTp.time);
+    const grid = buildTimingGrid({
+      bpm: map.bpm || 140,
+      offset: firstTp ? firstTp.time : 0,
+      durationMs: lastTime,
+      divisor,
+      baseSliderVelocity: map.slider_velocity || 1.4,
+      timingPoints: map.timingPoints,
+    });
 
-    // Cap ticks per map for responsive browser training
-    const rawCount = Math.floor((lastTime - startTime) / Math.max(15, stepMs));
-    const tickCount = Math.min(2400, Math.max(32, rawCount));
-    const timestamps = Array.from({ length: tickCount }, (_, i) => Math.round(startTime + i * stepMs));
+    const tickCount = Math.min(2400, grid.timestamps.length);
+    if (tickCount < 16) {
+      await yieldToMain();
+      continue;
+    }
+    const timestamps = grid.timestamps.slice(0, tickCount);
+    const divIndices = grid.divIndices.slice(0, tickCount);
+    const tickLengths = grid.tickLengths.slice(0, tickCount);
+    const svMultipliers = grid.svMultipliers.slice(0, tickCount);
 
     let audioEnergy: Float32Array | null = null;
     let audioOnset: Float32Array | null = null;
     if (map.audioFile) {
       try {
         const decoded = await decodeAndAnalyzeAudio(map.audioFile);
-        const feats = await extractAudioTickFeatures(decoded.audioBuffer, timestamps);
+        const feats = await extractAudioTickFeatures(decoded.audioBuffer, timestamps, divisor);
         audioEnergy = feats.spectralEnergy;
         audioOnset = feats.onsetStrength;
         audioProcessedCount++;
@@ -236,23 +349,24 @@ async function extractMapSamples(
       };
     }
 
-    // Index hit objects onto ticks
+    // Index hit objects accurately onto multi-BPM timing grid ticks
     const noteBeginCols: number[][] = Array.from({ length: tickCount }, () => Array(keyCount).fill(0));
     const noteEndCols: number[][] = Array.from({ length: tickCount }, () => Array(keyCount).fill(0));
     const hasHoldAtTick = new Uint8Array(tickCount);
 
     for (const obj of hitObjs) {
-      const tIdx = Math.round((obj.time - startTime) / stepMs);
+      if (obj.time < timestamps[0] - 30 || obj.time > timestamps[tickCount - 1] + 30) continue;
+      const tIdx = findNearestTickIndex(timestamps, obj.time);
       if (tIdx >= 0 && tIdx < tickCount) {
         const col = Math.max(0, Math.min(keyCount - 1, obj.key));
         noteBeginCols[tIdx][col] = 1;
-        snapHitCounts[tIdx % divisor]++;
+        snapHitCounts[divIndices[tIdx] % divisor]++;
         if (obj.isHold) {
           hasHoldAtTick[tIdx] = 1;
           totalHoldObjects++;
           const endIdx = Math.min(
             tickCount - 1,
-            Math.max(tIdx, Math.round((obj.endTime - startTime) / stepMs)),
+            Math.max(tIdx, findNearestTickIndex(timestamps, obj.endTime)),
           );
           noteEndCols[endIdx][col] = 1;
           if (endIdx > tIdx) holdDurTicksList.push(endIdx - tIdx);
@@ -263,15 +377,16 @@ async function extractMapSamples(
       }
     }
 
-    const bpm = 60000 / tickLen;
-    const sv = map.slider_velocity || 1.4;
-    const ex1 = tickLen / 500 - 1;
-    const ex2 = bpm / 120 - 1;
-    const ex3 = (100 * sv) / 150 - 1;
-
     let prevActiveRowCols: number[] = [];
 
     for (let i = 0; i < tickCount; i++) {
+      const tickLen = tickLengths[i] || 500;
+      const bpm = 60000 / tickLen;
+      const sv = svMultipliers[i] || 1.4;
+      const ex1 = tickLen / 500 - 1;
+      const ex2 = bpm / 120 - 1;
+      const ex3 = (100 * sv) / 150 - 1;
+
       const activeCols: number[] = [];
       for (let c = 0; c < keyCount; c++) {
         if (noteBeginCols[i][c] === 1) activeCols.push(c);
@@ -333,14 +448,15 @@ async function extractMapSamples(
         if (audioEnergy && audioOnset) {
           winFeatures.push(audioEnergy[wi] * 0.7 + audioOnset[wi] * 0.3);
         } else {
-          const phase = wi % divisor === 0 ? 0.85 : wi % 2 === 0 ? 0.55 : 0.3;
+          const dSlot = divIndices[wi] ?? wi % divisor;
+          const phase = dSlot === 0 ? 0.85 : dSlot % 2 === 0 ? 0.55 : 0.3;
           const localNote = noteBeginCols[wi].some((v) => v === 1) ? 0.35 : 0;
           winFeatures.push(Math.min(1, phase + localNote));
         }
       }
 
       const divOneHot = [0, 0, 0, 0];
-      const divSlot = i % divisor;
+      const divSlot = divIndices[i] ?? i % divisor;
       if (divSlot < 4) divOneHot[divSlot] = 1;
 
       features.push([...winFeatures, ...divOneHot, ex1, ex2, ex3]);
@@ -389,7 +505,7 @@ async function extractMapSamples(
 
   const totalObj = Math.max(1, totalTapObjects + totalHoldObjects);
   const holdRatio = totalHoldObjects / totalObj;
-  const derivedHoldFavor = clampRoundStep(-0.6 + holdRatio * 2.1, -0.8, 0.85, 0.05);
+  const derivedHoldFavor = clampRoundStep(-0.35 + holdRatio * 1.85, -0.9, 0.9, 0.05);
 
   let derivedHoldMaxTicks = 8;
   if (holdDurTicksList.length > 0) {
@@ -1163,7 +1279,11 @@ function matchCustomPatterns(
       row.map((val) => (beginSet.has(t) ? val : 0)),
     );
     let endMat = bucket.patternNoteEnd[chosen].slice(0, inputLen).map((row, t) =>
-      row.map((val) => (endSet.has(t) ? val : 0)),
+      row.map((eVal, c) => {
+        const bVal = bucket.patternNoteBegin[chosen][t]?.[c] ?? 0;
+        if (bVal === 1) return beginSet.has(t) ? eVal : 0;
+        return endSet.has(t) ? eVal : 0;
+      }),
     );
 
     const isFlow =
@@ -1373,18 +1493,29 @@ export async function generateManiaChart(
   const divisor = Math.max(1, params.divisor || 4);
   const keyCount = Math.max(1, Math.min(18, params.mania_key_count));
   const bpm = Math.max(30, params.bpm || 140);
-  const tickLength = 60000 / bpm;
-  const stepMs = tickLength / divisor;
   const durationMs = Math.max(15000, params.durationMs || 90000);
-  let startTime = Number.isFinite(params.offset) ? params.offset : 0;
-  while (startTime < 0) startTime += stepMs;
 
-  // Step 4: New Map Reader & Timeline
+  // Step 4: New Map Reader & Exact Multi-BPM Timeline
   const t4 = performance.now();
-  const rawTickCount = Math.floor((durationMs - startTime) / stepMs);
   const timeInterval = 16;
-  const tickCount = Math.max(32, rawTickCount - (rawTickCount % timeInterval));
-  const timestamps = Array.from({ length: tickCount }, (_, i) => Math.round(startTime + i * stepMs));
+  const grid = buildTimingGrid({
+    bpm,
+    offset: Number.isFinite(params.offset) ? params.offset : 0,
+    durationMs,
+    divisor,
+    baseSliderVelocity: params.slider_velocity || 1.4,
+    timingPoints: params.timingPoints,
+  });
+
+  // Ensure minimum 32 ticks even on very short configs
+  const timestamps = grid.timestamps;
+  const divIndices = grid.divIndices;
+  const tickLengths = grid.tickLengths;
+  const svMultipliers = grid.svMultipliers;
+  const tickCount = timestamps.length;
+  if (tickCount < 16) {
+    throw new Error('Timeline too short for beatmap generation. Increase duration or BPM.');
+  }
 
   let spectralEnergy: Float32Array;
   let onsetStrength: Float32Array;
@@ -1425,7 +1556,7 @@ export async function generateManiaChart(
     vocalSoloScore = new Float32Array(tickCount);
 
     for (let i = 0; i < tickCount; i++) {
-      const divPos = i % divisor;
+      const divPos = divIndices[i] ?? i % divisor;
       const base = divPos === 0 ? 0.85 : divPos === 2 ? 0.65 : 0.42;
       const phrase = 0.18 * Math.sin(i / 24) + 0.1 * Math.cos(i / 53);
       const val = Math.max(0.1, Math.min(1, base + phrase));
@@ -1549,19 +1680,24 @@ export async function generateManiaChart(
         }),
       );
 
-      const numSeq = Math.floor(tickCount / timeInterval);
-      const ex1 = tickLength / 500 - 1;
-      const ex2 = bpm / 120 - 1;
-      const ex3 = (100 * params.slider_velocity) / 150 - 1;
+      const numSeq = Math.ceil(tickCount / timeInterval);
       const inputFlat = new Float32Array(numSeq * timeInterval * FEATURE_DIM);
 
-      for (let i = 0; i < tickCount; i++) {
+      for (let i = 0; i < numSeq * timeInterval; i++) {
+        const srcIdx = Math.min(tickCount - 1, i);
+        const tLen = tickLengths[srcIdx] || 60000 / bpm;
+        const localBpm = 60000 / tLen;
+        const sv = svMultipliers[srcIdx] || params.slider_velocity || 1.4;
+        const ex1 = tLen / 500 - 1;
+        const ex2 = localBpm / 120 - 1;
+        const ex3 = (100 * sv) / 150 - 1;
+
         const base = i * FEATURE_DIM;
         for (let w = -3; w <= 3; w++) {
-          const wi = Math.max(0, Math.min(tickCount - 1, i + w));
+          const wi = Math.max(0, Math.min(tickCount - 1, srcIdx + w));
           inputFlat[base + (w + 3)] = spectralEnergy[wi] * 0.7 + onsetStrength[wi] * 0.3;
         }
-        const divSlot = i % divisor;
+        const divSlot = divIndices[srcIdx] ?? srcIdx % divisor;
         if (divSlot < 4) inputFlat[base + 7 + divSlot] = 1;
         inputFlat[base + 11] = ex1;
         inputFlat[base + 12] = ex2;
@@ -1589,15 +1725,26 @@ export async function generateManiaChart(
   }
 
   if (!usedTfModel) {
-    // Full-band spectral + vocal sustain + beat-phase scoring
+    // Full-band spectral + vocal sustain + beat-phase scoring (calibrated so hold_favor matches real LN%)
     const keyBias = keyCount >= 6 ? 0.08 : 0;
     for (let i = 0; i < tickCount; i++) {
-      const divPos = i % divisor;
-      const beatAccent = divPos === 0 ? 0.32 : divPos === 2 ? 0.16 : -0.04;
+      const divPos = divIndices[i] ?? i % divisor;
+      const beatAccent = divPos === 0 ? 0.32 : divPos === Math.floor(divisor / 2) ? 0.16 : -0.04;
       const gIdx = Math.min(resolvedGroupStyles.length - 1, Math.floor(i / timeInterval));
       const gStyle = resolvedGroupStyles[gIdx];
       const vocalSustained =
-        i + 1 < tickCount && vocalMidEnergy[i] > 0.36 && vocalMidEnergy[i + 1] > 0.32 && spectralFlux[i + 1] < 0.3;
+        i + 1 < tickCount && vocalMidEnergy[i] > 0.3 && vocalMidEnergy[i + 1] > 0.25 && spectralFlux[i + 1] < 0.36;
+
+      const focus = params.dominant_focus || 'auto';
+      let focusObjBonus = 0;
+      let focusHoldBonus = 0;
+      if (focus === 'vocal') {
+        focusObjBonus = vocalMidEnergy[i] * 0.22;
+        focusHoldBonus = vocalMidEnergy[i] * 0.28 + 0.12;
+      } else if (focus === 'instrumental') {
+        focusObjBonus = spectralFlux[i] * 0.22 + lowEnergy[i] * 0.22;
+        focusHoldBonus = -0.15;
+      }
 
       objScores[i] =
         spectralFlux[i] * 0.42 +
@@ -1605,28 +1752,31 @@ export async function generateManiaChart(
         lowEnergy[i] * 0.22 +
         rmsEnergy[i] * 0.18 +
         beatAccent +
-        keyBias -
+        keyBias +
+        focusObjBonus -
         0.34;
 
       circleScores[i] =
-        spectralFlux[i] * 0.5 +
-        lowEnergy[i] * 0.22 +
-        (divPos === 0 ? 0.14 : 0) +
-        (gStyle === 'jack' || gStyle === 'stream' ? 0.1 : 0);
+        spectralFlux[i] * 0.42 +
+        lowEnergy[i] * 0.18 +
+        (divPos === 0 ? 0.08 : 0) +
+        (gStyle === 'jack' || gStyle === 'chordjack' ? 0.26 : gStyle === 'stream' ? 0.14 : 0.04);
 
       holdScores[i] =
-        (vocalSustained ? 0.38 : 0) +
-        (1 - spectralFlux[i]) * 0.26 +
-        vocalMidEnergy[i] * 0.24 -
+        (vocalSustained ? 0.32 : 0) +
+        (1 - spectralFlux[i]) * 0.24 +
+        vocalMidEnergy[i] * 0.26 +
+        (gStyle === 'ln' || gStyle === 'vocal_solo' ? 0.22 : 0) +
+        focusHoldBonus -
         0.26;
 
       // Encourage LN release right as vocal/mid energy drops or a new transient hits
       const nextFlux = i + 1 < tickCount ? spectralFlux[i + 1] : 0.4;
       const vocalDrop = i > 0 ? Math.max(0, vocalMidEnergy[i - 1] - vocalMidEnergy[i]) : 0;
       endScores[i] =
-        (divPos === 0 || divPos === 2 ? 0.18 : -0.14) +
-        vocalDrop * 0.45 +
-        (nextFlux > 0.45 ? 0.2 : -0.15);
+        (divPos === 0 ? 0.24 : divisor >= 4 && divPos === 2 ? 0.14 : -0.1) +
+        vocalDrop * 0.55 +
+        (nextFlux > 0.45 ? 0.24 : -0.12);
     }
   }
 
@@ -1641,10 +1791,10 @@ export async function generateManiaChart(
   let activePoolCount = 0;
 
   for (let i = 0; i < tickCount; i++) {
-    const divIdx = i % divisor;
+    const divIdx = divIndices[i] ?? i % divisor;
     const divFavor = params.divisor_favor[divIdx] ?? 0;
     objScores[i] += divFavor;
-    holdScores[i] += params.hold_favor;
+    holdScores[i] += params.hold_favor * 0.55;
 
     if (options.audioBuffer) {
       const p = presenceScore[i];
@@ -1849,54 +1999,144 @@ export async function generateManiaChart(
   }
 
   const objsEachKey: GeneratedManiaNote[][] = [];
+  const holdMaxTicks = Math.max(1, params.hold_max_ticks || 8);
+  const pureTapMode = (params.hold_favor ?? 0) <= -0.85;
+
   for (let k = 0; k < keyCount; k++) {
     const objsCurrentKey: GeneratedManiaNote[] = [];
-    let isHolding = false;
-    let holdStart = -1;
-    let holdStartIndex = -1;
 
-    for (let i = 0; i < noteBeginArray.length && i < timestamps.length; i++) {
-      const hasBegin = noteBeginArray[i]?.[k] === 1;
-      const hasEnd = noteEndArray[i]?.[k] === 1;
-      const ts = timestamps[i];
-
-      if (isHolding) {
-        if (hasEnd || hasBegin || i >= holdStartIndex + params.hold_max_ticks) {
-          isHolding = false;
-          objsCurrentKey.push({
-            begin: holdStart,
-            end: ts,
-            key: k,
-            tick: holdStartIndex,
-            isHold: ts > holdStart,
-          });
-        }
-      } else if (hasBegin) {
-        if (hasEnd) {
-          objsCurrentKey.push({
-            begin: ts,
-            end: ts,
-            key: k,
-            tick: i,
-            isHold: false,
-          });
-        } else {
-          isHolding = true;
-          holdStart = ts;
-          holdStartIndex = i;
-        }
+    // Collect every scheduled note start tick on column k
+    const laneStarts: number[] = [];
+    for (let i = 0; i < noteBeginArray.length && i < tickCount; i++) {
+      if (noteBeginArray[i]?.[k] === 1) {
+        laneStarts.push(i);
       }
     }
 
-    if (isHolding) {
-      const lastTs = timestamps[Math.min(timestamps.length - 1, holdStartIndex + 1)] ?? holdStart;
-      objsCurrentKey.push({
-        begin: holdStart,
-        end: lastTs,
-        key: k,
-        tick: holdStartIndex,
-        isHold: lastTs > holdStart,
-      });
+    for (let sIdx = 0; sIdx < laneStarts.length; sIdx++) {
+      const startTick = laneStarts[sIdx];
+      const nextSameColTick = sIdx + 1 < laneStarts.length ? laneStarts[sIdx + 1] : tickCount;
+      const beginMs = timestamps[startTick];
+      const nextSameColMs =
+        nextSameColTick < tickCount ? timestamps[nextSameColTick] : beginMs + 10000;
+
+      const gIdx = Math.min(resolvedGroupStyles.length - 1, Math.floor(startTick / metronomeLen));
+      const gStyle = resolvedGroupStyles[gIdx] || 'balanced';
+      const datasetSuggestsHold = noteEndArray[startTick]?.[k] === 0;
+      const predWantsHold = isHoldPred[startTick] === 1;
+      const lnMargin = holdScores[startTick] - circleScores[startTick];
+
+      const wantsHold =
+        !pureTapMode &&
+        (params.hold_favor >= 0.78
+          ? predWantsHold || datasetSuggestsHold
+          : params.hold_favor >= 0.42
+          ? (predWantsHold && datasetSuggestsHold) ||
+            lnMargin > 0.22 ||
+            (datasetSuggestsHold && gStyle !== 'jack' && gStyle !== 'chordjack' && lnMargin > -0.15)
+          : params.hold_favor >= -0.25
+          ? (predWantsHold && datasetSuggestsHold) || lnMargin > 0.36
+          : predWantsHold && datasetSuggestsHold && lnMargin > 0.25);
+
+      // Leave at least 1 tick gap before next hit on the same lane so LNs never lock/overlap
+      const maxAllowTick = Math.min(
+        tickCount - 1,
+        startTick + holdMaxTicks,
+        nextSameColTick - 1,
+      );
+
+      if (!wantsHold || maxAllowTick <= startTick) {
+        objsCurrentKey.push({
+          begin: beginMs,
+          end: beginMs,
+          key: k,
+          tick: startTick,
+          isHold: false,
+        });
+        continue;
+      }
+
+      // Score candidate release ticks in [startTick + 1, maxAllowTick] for clean rhythmic & vocal release
+      const idealTicks = Math.max(
+        1,
+        Math.min(
+          holdMaxTicks,
+          Math.round(1 + ((Math.max(-0.5, params.hold_favor) + 0.5) / 1.5) * (holdMaxTicks - 1) * 0.8),
+        ),
+      );
+
+      let bestReleaseTick = -1;
+      let bestReleaseScore = -Infinity;
+      let enteredQuiet = false;
+
+      for (let r = startTick + 1; r <= maxAllowTick; r++) {
+        const endMs = timestamps[r];
+        const durMs = endMs - beginMs;
+        const gapToNextMs = nextSameColMs - endMs;
+
+        // Enforce playable LN length (>= 50ms) and clean LN tail release gap (>= 30ms before next note on same lane)
+        if (durMs < 50) continue;
+        if (sIdx + 1 < laneStarts.length && gapToNextMs < 30) continue;
+
+        let sc = 0;
+        const dSlot = divIndices[r] ?? r % divisor;
+
+        // 1. Pattern dataset / archetype release hint
+        if (noteEndArray[r]?.[k] === 1) sc += 0.55;
+
+        // 2. Rhythm model end score
+        sc += Math.max(-0.3, Math.min(0.5, endScores[r] * 0.45));
+
+        // 3. Beat-subdivision snap (prefer 1/1 white & 1/2 red releases)
+        if (dSlot === 0) sc += 0.4;
+        else if (divisor >= 4 && dSlot === Math.floor(divisor / 2)) sc += 0.26;
+        else if (dSlot % 2 === 0) sc += 0.1;
+        else sc -= 0.08;
+
+        // 4. Vocal drop & next transient attack phrasing
+        if (options.audioBuffer) {
+          const vocalDrop = Math.max(0, vocalMidEnergy[r - 1] - vocalMidEnergy[r]);
+          sc += vocalDrop * 0.65;
+          if (r + 1 < tickCount && onsetStrength[r + 1] > 0.55) {
+            sc += 0.38;
+          }
+          if (presenceScore[r] < restThreshold) {
+            if (!enteredQuiet) {
+              sc += 0.95; // release cleanly right when music drops into rest
+              enteredQuiet = true;
+            } else {
+              sc -= 1.4; // never keep holding deeper into silent rest
+            }
+          }
+        }
+
+        // 5. Gentle target-duration shaping
+        sc -= Math.abs((r - startTick) - idealTicks) * 0.05;
+
+        if (sc > bestReleaseScore) {
+          bestReleaseScore = sc;
+          bestReleaseTick = r;
+        }
+      }
+
+      if (bestReleaseTick > startTick) {
+        objsCurrentKey.push({
+          begin: beginMs,
+          end: timestamps[bestReleaseTick],
+          key: k,
+          tick: startTick,
+          isHold: true,
+        });
+      } else {
+        // Fallback to crisp Tap note if no valid non-overlapping release exists
+        objsCurrentKey.push({
+          begin: beginMs,
+          end: beginMs,
+          key: k,
+          tick: startTick,
+          isHold: false,
+        });
+      }
     }
 
     objsEachKey.push(objsCurrentKey);
@@ -1953,7 +2193,7 @@ export async function generateManiaChart(
   const divisorCounts = Array(divisor).fill(0);
   for (const n of mergedNotes) {
     if (n.key >= 0 && n.key < keyCount) columnCounts[n.key]++;
-    const dIdx = n.tick % divisor;
+    const dIdx = divIndices[n.tick] ?? n.tick % divisor;
     if (dIdx >= 0 && dIdx < divisor) divisorCounts[dIdx]++;
   }
 

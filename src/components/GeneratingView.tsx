@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Music, Play, RotateCcw, Upload } from 'lucide-react';
 import type {
   GeneratingJobState,
@@ -31,6 +31,22 @@ interface GeneratingViewProps {
   onGenerate: () => Promise<void>;
 }
 
+function getDivisorSnapLabel(divisor: number, idx: number): string {
+  if (divisor === 1) return '1/1 (White)';
+  if (divisor === 2) return idx === 0 ? '1/1 (White)' : '1/2 (Red)';
+  if (divisor === 3) return ['1/1 (White)', '1/3 (Purple)', '2/3 (Purple)'][idx] || `Tick ${idx + 1}`;
+  if (divisor === 4) {
+    return ['1/1 (White)', '1/4 (Blue)', '1/2 (Red)', '3/4 (Blue)'][idx] || `Tick ${idx + 1}`;
+  }
+  if (divisor === 6) {
+    return ['1/1 (White)', '1/6', '1/3 (Purple)', '1/2 (Red)', '2/3 (Purple)', '5/6'][idx] || `Tick ${idx + 1}`;
+  }
+  if (divisor === 8) {
+    return ['1/1 (White)', '1/8', '1/4 (Blue)', '3/8', '1/2 (Red)', '5/8', '3/4 (Blue)', '7/8'][idx] || `Tick ${idx + 1}`;
+  }
+  return idx === 0 ? '1/1 (White)' : `${idx}/${divisor}`;
+}
+
 export const GeneratingView: React.FC<GeneratingViewProps> = ({
   activeModel,
   params,
@@ -53,6 +69,16 @@ export const GeneratingView: React.FC<GeneratingViewProps> = ({
   const audioInputRef = useRef<HTMLInputElement>(null);
   const osuInputRef = useRef<HTMLInputElement>(null);
   const [showRawOsu, setShowRawOsu] = useState<boolean>(false);
+  const [bpmDraft, setBpmDraft] = useState<string>(String(params.bpm));
+  const [offsetDraft, setOffsetDraft] = useState<string>(String(params.offset));
+
+  useEffect(() => {
+    setBpmDraft(String(params.bpm));
+  }, [params.bpm]);
+
+  useEffect(() => {
+    setOffsetDraft(String(params.offset));
+  }, [params.offset]);
 
   const handleAudioChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -72,7 +98,9 @@ export const GeneratingView: React.FC<GeneratingViewProps> = ({
     const d = Math.max(1, Math.min(8, newDivisor));
     setParams((prev) => {
       const nextFavor = Array.from({ length: d }, (_, i) => prev.divisor_favor[i] ?? 0);
-      return { ...prev, divisor: d, divisor_favor: nextFavor };
+      const ratio = d / Math.max(1, prev.divisor);
+      const nextHoldMax = Math.max(1, Math.min(64, Math.round(prev.hold_max_ticks * ratio)));
+      return { ...prev, divisor: d, divisor_favor: nextFavor, hold_max_ticks: nextHoldMax };
     });
   };
 
@@ -197,7 +225,39 @@ export const GeneratingView: React.FC<GeneratingViewProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs text-slate-400 mb-1">BPM</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs text-slate-400">BPM</label>
+                {!generatingJob.timedOsuFileName && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setParams((prev) => ({
+                          ...prev,
+                          bpm: Math.max(30, Number((prev.bpm / 2).toFixed(2))),
+                        }))
+                      }
+                      className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                      title="Halve BPM (if estimated at double time)"
+                    >
+                      ×½
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setParams((prev) => ({
+                          ...prev,
+                          bpm: Math.min(400, Number((prev.bpm * 2).toFixed(2))),
+                        }))
+                      }
+                      className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                      title="Double BPM (if estimated at half time)"
+                    >
+                      ×2
+                    </button>
+                  </div>
+                )}
+              </div>
               {generatingJob.timedOsuFileName ? (
                 <div className="w-full font-mono bg-[#0B0F17]/70 border border-slate-800/80 rounded-lg px-2.5 py-2 text-slate-300 tabular-nums">
                   {params.bpm}
@@ -205,11 +265,27 @@ export const GeneratingView: React.FC<GeneratingViewProps> = ({
               ) : (
                 <input
                   type="number"
-                  min={40}
+                  min={30}
                   max={400}
-                  step="0.1"
-                  value={params.bpm}
-                  onChange={(e) => setParams({ ...params, bpm: Number(e.target.value) || 120 })}
+                  step="0.05"
+                  value={bpmDraft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setBpmDraft(val);
+                    const num = Number(val);
+                    if (val.trim() !== '' && Number.isFinite(num) && num >= 30 && num <= 400) {
+                      setParams((prev) => ({ ...prev, bpm: num }));
+                    }
+                  }}
+                  onBlur={() => {
+                    const num = Number(bpmDraft);
+                    const clamped =
+                      Number.isFinite(num) && num > 0
+                        ? Math.max(30, Math.min(400, num))
+                        : params.bpm || 120;
+                    setBpmDraft(String(clamped));
+                    setParams((prev) => ({ ...prev, bpm: clamped }));
+                  }}
                   className="w-full font-mono bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-slate-100"
                 />
               )}
@@ -225,12 +301,27 @@ export const GeneratingView: React.FC<GeneratingViewProps> = ({
               ) : (
                 <input
                   type="number"
-                  value={params.offset}
-                  onChange={(e) => setParams({ ...params, offset: Number(e.target.value) || 0 })}
+                  step="1"
+                  value={offsetDraft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setOffsetDraft(val);
+                    if (val === '' || val === '-') return;
+                    const num = Number(val);
+                    if (Number.isFinite(num)) {
+                      setParams((prev) => ({ ...prev, offset: Math.round(num) }));
+                    }
+                  }}
+                  onBlur={() => {
+                    const num = Number(offsetDraft);
+                    const valid = Number.isFinite(num) ? Math.round(num) : params.offset;
+                    setOffsetDraft(String(valid));
+                    setParams((prev) => ({ ...prev, offset: valid }));
+                  }}
                   className="w-full font-mono bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-slate-100"
                 />
               )}
-              <p className="text-[11px] text-slate-500 mt-1">First downbeat timing offset.</p>
+              <p className="text-[11px] text-slate-500 mt-1">First downbeat timing offset (supports negative).</p>
             </div>
 
             <div>
@@ -419,17 +510,17 @@ export const GeneratingView: React.FC<GeneratingViewProps> = ({
                   onChange={(e) => handleDivisorChange(Number(e.target.value))}
                   className="font-mono bg-[#0B0F17] border border-slate-800 rounded px-2 py-0.5 text-slate-200"
                 >
-                  <option value={4}>divisor=4</option>
-                  <option value={3}>divisor=3</option>
-                  <option value={6}>divisor=6</option>
+                  <option value={1}>divisor=1 (1/1)</option>
+                  <option value={2}>divisor=2 (1/2)</option>
+                  <option value={3}>divisor=3 (1/3)</option>
+                  <option value={4}>divisor=4 (1/4)</option>
+                  <option value={6}>divisor=6 (1/6)</option>
+                  <option value={8}>divisor=8 (1/8)</option>
                 </select>
               </div>
               <div className="grid grid-cols-2 gap-2">
                 {params.divisor_favor.map((val, idx) => {
-                  const snapLabel =
-                    params.divisor === 4
-                      ? ['1/1 (White)', '1/4 (Blue)', '1/2 (Red)', '3/4 (Blue)'][idx]
-                      : `Tick ${idx + 1}`;
+                  const snapLabel = getDivisorSnapLabel(params.divisor, idx);
                   return (
                     <div key={idx} className="bg-[#0B0F17] border border-slate-800 rounded-lg p-2">
                       <div className="flex justify-between text-[11px] text-slate-400 mb-1">
@@ -475,7 +566,7 @@ export const GeneratingView: React.FC<GeneratingViewProps> = ({
                   className="w-full font-mono bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-slate-200"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Max Long Note duration in ticks before forced release (e.g. 8 = 2 beats).
+                  Max Long Note duration ({(params.hold_max_ticks / Math.max(1, params.divisor)).toFixed(2)} beats at 1/{params.divisor}) before release.
                 </p>
               </div>
               <div>
@@ -571,6 +662,29 @@ export const GeneratingView: React.FC<GeneratingViewProps> = ({
                 </select>
                 <p className="text-[11px] text-slate-500 mt-1">
                   Choose Auto to let the full-song FFT match each section dynamically, or lock the chart to a specific osu!mania pattern discipline.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-mono text-slate-400 mb-1">
+                  dominant_focus (Vocal vs Instrumental)
+                </label>
+                <select
+                  value={params.dominant_focus || 'auto'}
+                  onChange={(e) =>
+                    setParams({
+                      ...params,
+                      dominant_focus: e.target.value as 'auto' | 'vocal' | 'instrumental',
+                    })
+                  }
+                  className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200"
+                >
+                  <option value="auto">Auto-Detect Vocal/Instrumental Balance (Default)</option>
+                  <option value="vocal">Vocal Dominant (Prioritize vocal sustain &amp; melodic LNs)</option>
+                  <option value="instrumental">Instrumental Dominant (Prioritize drums, bass &amp; rhythm streams)</option>
+                </select>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  When vocals are present in the song, tune whether notes follow vocal melodies/sustains or instrumental accompaniment.
                 </p>
               </div>
 
@@ -681,6 +795,8 @@ export const GeneratingView: React.FC<GeneratingViewProps> = ({
                 offsetMs={params.offset}
                 durationMs={params.durationMs}
                 audioUrl={audioUrl}
+                timingPoints={params.timingPoints}
+                sliderVelocity={params.slider_velocity}
               />
 
               {/* 1. Process */}

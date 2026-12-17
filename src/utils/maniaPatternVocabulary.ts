@@ -188,10 +188,15 @@ export function synthesizeManiaArchetypeGroup(params: {
       : Math.floor(Math.random() * keyCount);
   let anchorRun = 0;
 
+  const activeHoldCols = new Set<number>();
+
   for (let t = 0; t < len; t++) {
     if (bGroup[t] !== 1) {
-      if (eGroup[t] === 1 && lastCols.length > 0) {
-        endMat[t][lastCols[0]] = 1;
+      if (eGroup[t] === 1 && activeHoldCols.size > 0) {
+        for (const hc of activeHoldCols) {
+          endMat[t][hc] = 1;
+        }
+        activeHoldCols.clear();
       }
       continue;
     }
@@ -272,9 +277,18 @@ export function synthesizeManiaArchetypeGroup(params: {
       chosenCols = pickColsExcluding(keyCount, chordSize, new Set(lastCols), true);
     }
 
+    const isHoldHere = hGroup[t] === 1;
     for (const c of chosenCols) {
+      if (activeHoldCols.has(c)) {
+        endMat[t][c] = 1;
+        activeHoldCols.delete(c);
+      }
       beginMat[t][c] = 1;
-      if (eGroup[t] === 1) endMat[t][c] = 1;
+      if (isHoldHere) {
+        activeHoldCols.add(c);
+      } else {
+        endMat[t][c] = 1;
+      }
     }
     lastCols = chosenCols;
   }

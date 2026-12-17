@@ -741,8 +741,11 @@ async function createServer() {
             if (t < mLen) {
               const bVal = keyData.patternNoteBegin[baseOffset + t * keyCount + c] ?? 0;
               const eVal = keyData.patternNoteEnd[baseOffset + t * keyCount + c] ?? 0;
-              bRow.push(beginSet.has(t) ? bVal : 0);
-              eRow.push(endSet.has(t) ? eVal : 0);
+              const outB = beginSet.has(t) ? bVal : 0;
+              const outE =
+                bVal === 1 ? (beginSet.has(t) ? eVal : 0) : endSet.has(t) ? eVal : 0;
+              bRow.push(outB);
+              eRow.push(outE);
             } else {
               bRow.push(0);
               eRow.push(0);
